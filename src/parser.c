@@ -63,7 +63,7 @@ static Program unroll(Program subprog, uint8_t mul) {
 }
 
 Program parse(char *source, size_t srclen, size_t *i, int *depth, bool interpret) {
-    Program program = program_init(interpret);
+    Program program = program_init();
     uint16_t shift = 0;
     int16_t total_shift = 0;
     uint8_t base_value = 0;
