@@ -6,9 +6,11 @@
 
 #include "compiler.h"
 
+#define TAPE 0x10000000      // where generated programs map their tape
+
 #define emit(...) { \
     uint8_t opcodes[] = { __VA_ARGS__ }; \
-    bytecode_append(&bytecode, sizeof(opcodes), opcodes); \
+    bytecode_append(bytecode, sizeof(opcodes), opcodes); \
 }
 
 #define imm8(value) (value) & 0xFF
@@ -28,88 +30,246 @@ static void bytecode_append(ByteCode *bytecode, size_t argc, uint8_t *argv) {
     bytecode->length += argc;
 }
 
-ByteCode compile(Program program) {
-    ByteCode bytecode = { .length = 0, .capacity = 256, .ops = malloc(256 * sizeof(uint8_t)) };
+static void emit_shift(ByteCode *bytecode, uint16_t shift) {
+    if(shift == 0) {
+        return;
+    }
 
+    if((int16_t)shift == (int8_t)shift) {
+        emit(
+            /* addw imm8, %si           */  0x66, 0x83, 0xC6, imm8(shift)
+        )
+    } else {
+        emit(
+            /* addw imm16, %si          */  0x66, 0x81, 0xC6, imm16(shift)
+        )
+    }
+}
+
+// Jumps back to `target`, whose distance is already known
+static void emit_jrnz(ByteCode *bytecode, size_t target) {
+    int64_t displacement = (int64_t)target - (int64_t)(bytecode->length + 2);
+
+    if(displacement >= INT8_MIN) {
+        emit(
+            /* jnz rel8                 */  0x75, imm8(displacement)
+        )
+    } else {
+        // the long form ends four bytes later
+        displacement -= 4;
+        emit(
+            /* jnz rel32                */  0x0F, 0x85, imm32(displacement)
+        )
+    }
+}
+
+// The distance of a forward jump is unknown until the code it skips has been
+// emitted, so leave room for the long form. Returns the position to patch.
+static size_t open_jrz(ByteCode *bytecode) {
+    size_t position = bytecode->length;
+    emit(0, 0, 0, 0, 0, 0)
+    return position;
+}
+
+// Jump from `position` to here. The skipped code only contains complete loops,
+// so its own jumps are unaffected if it moves down.
+static void close_jrz(ByteCode *bytecode, size_t position) {
+    size_t skipped = bytecode->length - position - 6;
+    uint8_t *branch = &bytecode->ops[position];
+
+    if(skipped <= INT8_MAX) {
+        branch[0] = 0x74;                       /* jz rel8  */
+        branch[1] = (uint8_t)skipped;
+        memmove(&branch[2], &branch[6], skipped);
+        bytecode->length -= 4;
+    } else {
+        const uint8_t jz[] = { 0x0F, 0x84, imm32(skipped) };    /* jz rel32 */
+        memcpy(branch, jz, sizeof(jz));
+    }
+}
+
+// ModRM byte and displacement addressing offset(%rsi)
+static void emit_address(ByteCode *bytecode, uint8_t reg, int16_t offset) {
+    if(offset == 0) {
+        emit(0x06 | (reg << 3))
+    } else if(offset == (int8_t)offset) {
+        emit(0x46 | (reg << 3), imm8(offset))
+    } else {
+        emit(0x86 | (reg << 3), imm32(offset))
+    }
+}
+
+// `offset` is the current cell, relative to %rsi
+static void emit_command(ByteCode *bytecode, VmCommand command, int16_t offset, bool load, bool flags_set) {
+    if(load) {
+        emit(
+            /* movzbl source(%rsi), %eax */ 0x0F, 0xB6
+        )
+        emit_address(bytecode, 0, (int16_t)(offset + command.jump));
+    }
+
+    switch(command.op) {
+        case OP_JRZ:
+        case OP_JRNZ:
+            if(!flags_set) {
+                emit(
+                    /* testb $255, (%rsi)       */  0xF6, 0x06, imm8(255)
+                )
+            }
+            break;                                  // the caller adds the branch
+        case OP_ADD:
+            emit(
+                /* addb imm8, offset(%rsi)  */  0x80
+            )
+            emit_address(bytecode, 0, offset);
+            emit(imm8(command.value))
+            break;
+        case OP_SET:
+            emit(
+                /* movb imm8, offset(%rsi)  */  0xC6
+            )
+            emit_address(bytecode, 0, offset);
+            emit(imm8(command.value))
+            break;
+        case OP_CPY:
+            emit(
+                /* addb %al, offset(%rsi)   */  0x00
+            )
+            emit_address(bytecode, 0, offset);
+            break;
+        case OP_MUL:
+            emit(
+                /* imul $imm8, %eax, %edi   */  0x6B, 0xF8, imm8(command.value),
+                /* addb %dil, offset(%rsi)  */  0x40, 0x00
+            )
+            emit_address(bytecode, 7, offset);
+            break;
+        case OP_PUTC:
+            emit(
+                /* mov %edx, %eax           */  0x89, 0xD0,
+                /* mov %edx, %edi           */  0x89, 0xD7,
+                /* syscall                  */  0x0F, 0x05
+            )
+            break;
+        case OP_GETC:
+            emit(
+                /* xor %eax, %eax           */  0x31, 0xC0,
+                /* xor %edi, %edi           */  0x31, 0xFF,
+                /* syscall                  */  0x0F, 0x05
+            )
+            break;
+        case OP_END:
+            emit(
+                /* ret                      */  0xC3
+            )
+            break;
+    }
+}
+
+ByteCode compile(Program program) {
+    ByteCode *bytecode = &(ByteCode) { .length = 0, .capacity = 256, .ops = malloc(256 * sizeof(uint8_t)) };
+
+    size_t *offsets = malloc(program.length * sizeof(size_t));
+
+    // forward jumps still to be patched, innermost last
+    struct { size_t end; size_t position; } *open = malloc(program.length * sizeof(*open));
+    size_t depth = 0;
+
+    // Map the same 64K tape three times in a row and keep %si in the middle view,
+    // so that any 16-bit offset from %rsi wraps around the tape. mremap with an
+    // old size of zero maps the same pages again.
     emit(
-        /* mov $65536, %ecx         */  0xB9, imm32(65536),
-        /* mov %rsp, %r10           */  0x49, 0x89, 0xE2,
-        /* sub %rcx, %rsp           */  0x48, 0x29, 0xCC,
-        /* xor %eax, %eax           */  0x31, 0xC0,
-        /* mov %rsp, %rsi           */  0x48, 0x89, 0xE6,
-        /* xorw %sp, %sp            */  0x66, 0x31, 0xE4,
-        /* mov $1, %edx             */  0xBA, imm32(1),
-        /* mov %rsp, %rdi           */  0x48, 0x89, 0xE7,
-        /* rep stosb                */  0xF3, 0xAA
+        /* mov $TAPE, %edi          */  0xBF, imm32(TAPE),
+        /* mov $65536, %esi         */  0xBE, imm32(65536),
+        /* mov $3, %edx             */  0xBA, imm32(3),             // read, write
+        /* mov $0x31, %r10d         */  0x41, 0xBA, imm32(0x31),    // shared, fixed, anonymous
+        /* xor %r9d, %r9d           */  0x45, 0x31, 0xC9,
+        /* mov $9, %eax             */  0xB8, imm32(9),             // mmap: first view
+        /* syscall                  */  0x0F, 0x05,
+
+        /* xor %esi, %esi           */  0x31, 0xF6,
+        /* mov $65536, %edx         */  0xBA, imm32(65536),
+        /* mov $3, %r10d            */  0x41, 0xBA, imm32(3),       // may move, fixed
+        /* mov $TAPE+64K, %r8d      */  0x41, 0xB8, imm32(TAPE + 0x10000),
+        /* mov $25, %eax            */  0xB8, imm32(25),            // mremap: second view
+        /* syscall                  */  0x0F, 0x05,
+        /* mov $TAPE+128K, %r8d     */  0x41, 0xB8, imm32(TAPE + 0x20000),
+        /* mov $25, %eax            */  0xB8, imm32(25),            // mremap: third view
+        /* syscall                  */  0x0F, 0x05,
+
+        /* mov $TAPE+96K-1, %esi    */  0xBE, imm32(TAPE + 0x17FFF),
+        /* mov $1, %edx             */  0xBA, imm32(1)
     )
+
+    uint16_t pointer = 0;
+    uint16_t offset = 0;    // moves not yet applied to %si
+    int32_t cached = -1;    // cell held in AL, if any
 
     for(size_t i = 0; i < program.length; i++) {
         VmCommand command = program.commands[i];
-        if(command.shift != 0) {
-            emit(
-                /* addw imm16, %si          */  0x66, 0x81, 0xC6, imm16(command.shift)
-            )
+
+        // both ways of reaching a jump target must agree on %si
+        if(command.target) {
+            emit_shift(bytecode, offset);
+            offset = 0;
         }
 
-        switch(command.op) {
-            case OP_JRZ:
-                emit(
-                    /* xor %ecx, %ecx           */  0x31, 0xC9,
-                    /* orb (%rsi), %cl          */  0x0A, 0x0E,
-                    /* jrz imm32                */  0x0F, 0x84, imm32(command.jump)
-                )
-                break;
-            case OP_JRNZ:
-                emit(
-                    /* testb $255, (%rsi)       */  0xF6, 0x06, imm8(255),
-                    /* jrnz imm32               */  0x0F, 0x85, imm32(command.jump - bytecode_weight(command))
-                )
-                break;
-            case OP_ADD:
-                emit(
-                    /* addb imm8, (%rsi)        */  0x80, 0x06, imm8(command.value)
-                )
-                break;
-            case OP_SET:
-                emit(
-                    /* movb imm8, (%rsi)        */  0xC6, 0x06, imm8(command.value)
-                )
-                break;
-            case OP_CPY:
-                emit(
-                    /* addb %cl, (%rsi)         */  0x00, 0x0E
-                )
-                break;
-            case OP_MUL:
-                emit(
-                    /* imulb imm8, %ecx, %eax   */  0x6B, 0xC1, imm8(command.value),
-                    /* addb %al, (%rsi)         */  0x00, 0x06
-                )
-                break;
-            case OP_PUTC:
-                emit(
-                    /* mov %edx, %eax           */  0x89, 0xD0,
-                    /* mov %edx, %edi           */  0x89, 0xD7,
-                    /* syscall                  */  0x0F, 0x05
-                )
-                break;
-            case OP_GETC:
-                emit(
-                    /* xor %eax, %eax           */  0x31, 0xC0,
-                    /* xor %edi, %edi           */  0x31, 0xFF,
-                    /* syscall                  */  0x0F, 0x05
-                )
-                break;
-            case OP_END:
-                emit(
-                    /* mov %r10, %rsp           */  0x4C, 0x89, 0xD4,
-                    /* ret                      */  0xC3
-                )
-                break;
+        while(depth > 0 && open[depth - 1].end == i) {
+            close_jrz(bytecode, open[--depth].position);
+        }
+
+        offsets[i] = bytecode->length;
+
+        pointer += command.shift;
+        offset += command.shift;
+
+        // jumps test the cell at %si, and system calls use it
+        bool flush = command.op == OP_JRZ || command.op == OP_JRNZ ||
+            command.op == OP_PUTC || command.op == OP_GETC;
+        bool moved = flush && offset != 0;
+
+        if(flush) {
+            emit_shift(bytecode, offset);
+            offset = 0;
+        }
+
+        // ADD on this cell already set ZF, unless something is in between
+        bool flags_set = i > 0 && !command.target && !moved && command.shift == 0 &&
+            program.commands[i - 1].op == OP_ADD;
+
+        bool load = false;
+
+        if(command.target) {
+            cached = -1;
+        }
+
+        if(command.op == OP_CPY || command.op == OP_MUL) {
+            uint16_t source = pointer + command.jump;
+            load = cached != source;
+            cached = source;
+        } else if(command.op == OP_ADD || command.op == OP_SET) {
+            if(cached == pointer) {
+                cached = -1;
+            }
+        } else {
+            cached = -1;
+        }
+
+        emit_command(bytecode, command, (int16_t)offset, load, flags_set);
+
+        if(command.op == OP_JRZ) {
+            open[depth].end = i + 1 + command.jump;
+            open[depth].position = open_jrz(bytecode);
+            depth++;
+        } else if(command.op == OP_JRNZ) {
+            emit_jrnz(bytecode, offsets[i + 1 + command.jump]);
         }
     }
 
-    return bytecode;
+    free(open);
+    free(offsets);
+
+    return *bytecode;
 }
 
 bool write_executable(ByteCode bytecode, char *path) {
