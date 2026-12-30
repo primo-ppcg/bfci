@@ -47,7 +47,7 @@ static void emit_shift(ByteCode *bytecode, uint16_t shift) {
 }
 
 // Jumps back to `target`, whose distance is already known
-static void emit_jrnz(ByteCode *bytecode, size_t target) {
+static void emit_jrne(ByteCode *bytecode, size_t target) {
     int64_t displacement = (int64_t)target - (int64_t)(bytecode->length + 2);
 
     if(displacement >= INT8_MIN) {
@@ -65,26 +65,27 @@ static void emit_jrnz(ByteCode *bytecode, size_t target) {
 
 // The distance of a forward jump is unknown until the code it skips has been
 // emitted, so leave room for the long form. Returns the position to patch.
-static size_t open_jrz(ByteCode *bytecode) {
+static size_t open_forward(ByteCode *bytecode) {
     size_t position = bytecode->length;
     emit(0, 0, 0, 0, 0, 0)
     return position;
 }
 
 // Jump from `position` to here. The skipped code only contains complete loops,
-// so its own jumps are unaffected if it moves down.
-static void close_jrz(ByteCode *bytecode, size_t position) {
+// so its own jumps are unaffected if it moves down. `condition` is the x86
+// condition code of the jump.
+static void close_forward(ByteCode *bytecode, size_t position, uint8_t condition) {
     size_t skipped = bytecode->length - position - 6;
     uint8_t *branch = &bytecode->ops[position];
 
     if(skipped <= INT8_MAX) {
-        branch[0] = 0x74;                       /* jz rel8  */
+        branch[0] = 0x70 | condition;           /* jcc rel8 */
         branch[1] = (uint8_t)skipped;
         memmove(&branch[2], &branch[6], skipped);
         bytecode->length -= 4;
     } else {
-        const uint8_t jz[] = { 0x0F, 0x84, imm32(skipped) };    /* jz rel32 */
-        memcpy(branch, jz, sizeof(jz));
+        const uint8_t jcc[] = { 0x0F, 0x80 | condition, imm32(skipped) };    /* jcc rel32 */
+        memcpy(branch, jcc, sizeof(jcc));
     }
 }
 
@@ -109,14 +110,20 @@ static void emit_command(ByteCode *bytecode, VmCommand command, int16_t offset, 
     }
 
     switch(command.op) {
-        case OP_JRZ:
-        case OP_JRNZ:
+        case OP_JRE:
+        case OP_JRNE:
             if(!flags_set) {
                 emit(
-                    /* testb $255, (%rsi)       */  0xF6, 0x06, imm8(255)
+                    /* cmpb imm8, (%rsi)        */  0x80, 0x3E, imm8(command.value)
                 )
             }
-            break;                                  // the caller adds the branch
+            // the caller adds the branch
+            break;
+        case OP_JRA:
+            emit(
+                /* cmpb imm8, (%rsi)        */  0x80, 0x3E, imm8(command.value)
+            )
+            break;
         case OP_ADD:
             emit(
                 /* addb imm8, offset(%rsi)  */  0x80
@@ -172,7 +179,7 @@ ByteCode compile(Program program) {
     size_t *offsets = malloc(program.length * sizeof(size_t));
 
     // forward jumps still to be patched, innermost last
-    struct { size_t end; size_t position; } *open = malloc(program.length * sizeof(*open));
+    struct { size_t end; size_t position; uint8_t condition; } *open = malloc(program.length * sizeof(*open));
     size_t depth = 0;
 
     // Map the same 64K tape three times in a row and keep %si in the middle view,
@@ -215,7 +222,8 @@ ByteCode compile(Program program) {
         }
 
         while(depth > 0 && open[depth - 1].end == i) {
-            close_jrz(bytecode, open[--depth].position);
+            depth--;
+            close_forward(bytecode, open[depth].position, open[depth].condition);
         }
 
         offsets[i] = bytecode->length;
@@ -224,7 +232,7 @@ ByteCode compile(Program program) {
         offset += command.shift;
 
         // jumps test the cell at %si, and system calls use it
-        bool flush = command.op == OP_JRZ || command.op == OP_JRNZ ||
+        bool flush = command.op == OP_JRE || command.op == OP_JRNE || command.op == OP_JRA ||
             command.op == OP_PUTC || command.op == OP_GETC;
         bool moved = flush && offset != 0;
 
@@ -233,8 +241,8 @@ ByteCode compile(Program program) {
             offset = 0;
         }
 
-        // ADD on this cell already set ZF, unless something is in between
-        bool flags_set = i > 0 && !command.target && !moved && command.shift == 0 &&
+        // ADD on this cell already compared it with zero, unless something is in between
+        bool flags_set = i > 0 && command.value == 0 && !command.target && !moved && command.shift == 0 &&
             program.commands[i - 1].op == OP_ADD;
 
         bool load = false;
@@ -257,12 +265,13 @@ ByteCode compile(Program program) {
 
         emit_command(bytecode, command, (int16_t)offset, load, flags_set);
 
-        if(command.op == OP_JRZ) {
+        if(command.op == OP_JRE || command.op == OP_JRA) {
+            open[depth].condition = command.op == OP_JRE ? 0x4 : 0x7;    // jz, ja
             open[depth].end = i + 1 + command.jump;
-            open[depth].position = open_jrz(bytecode);
+            open[depth].position = open_forward(bytecode);
             depth++;
-        } else if(command.op == OP_JRNZ) {
-            emit_jrnz(bytecode, offsets[i + 1 + command.jump]);
+        } else if(command.op == OP_JRNE) {
+            emit_jrne(bytecode, offsets[i + 1 + command.jump]);
         }
     }
 

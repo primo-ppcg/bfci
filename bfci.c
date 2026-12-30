@@ -39,7 +39,7 @@ static void display_help(char *name) {
     display_usage(name);
     fprintf(stderr,
         "\n"
-        "A simple, small, moderately optimizing compiling interpreter for the\n"
+        "A simple, small, optimizing compiling interpreter for the\n"
         "brainfuck programming language.\n"
         "\n"
         "Arguments:\n"
@@ -186,8 +186,9 @@ int main(int argc, char *argv[]) {
 
 #ifdef DEBUG
     static const char *OP_NAMES[] = {
-        "jrz",
-        "jrnz",
+        "jre",
+        "jrne",
+        "jra",
         "add",
         "set",
         "cpy",

@@ -9,8 +9,9 @@
 
 void vm_run(VmCommand *commands) {
     static const void *OP_LOOKUP[] = {
-        &&label_OP_JRZ,
-        &&label_OP_JRNZ,
+        &&label_OP_JRE,
+        &&label_OP_JRNE,
+        &&label_OP_JRA,
         &&label_OP_ADD,
         &&label_OP_SET,
         &&label_OP_CPY,
@@ -27,15 +28,22 @@ void vm_run(VmCommand *commands) {
 
     vm_go();
 
-    vm_op(OP_JRZ) {
-        if(tape[pointer] == 0) {
+    vm_op(OP_JRE) {
+        if(tape[pointer] == command.value) {
             commands += command.jump;
         }
         vm_next();
     }
 
-    vm_op(OP_JRNZ) {
-        if(tape[pointer] != 0) {
+    vm_op(OP_JRNE) {
+        if(tape[pointer] != command.value) {
+            commands += command.jump;
+        }
+        vm_next();
+    }
+
+    vm_op(OP_JRA) {
+        if(tape[pointer] > command.value) {
             commands += command.jump;
         }
         vm_next();

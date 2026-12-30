@@ -215,7 +215,7 @@ static void lower_elided(const Annotation *annotation, Emitter *emitter, uint16_
     size_t guard = 0;
 
     if(guarded) {
-        guard = barrier(emitter, OP_JRZ, at);
+        guard = barrier(emitter, OP_JRE, at);
     }
 
     if(analysis->run_body) {
@@ -245,6 +245,164 @@ static void lower_elided(const Annotation *annotation, Emitter *emitter, uint16_
     }
 }
 
+// Is this loop one step of a countdown: `block`, which decrements the control,
+// followed only by a loop on the same cell?
+static bool is_level(const Annotation *loop, const Block *block) {
+    if(loop->count != 2) {
+        return false;
+    }
+
+    const AnnotationOp *first = &loop->ops[0];
+    const AnnotationOp *second = &loop->ops[1];
+
+    if(first->type != AN_BLOCK || first->net_shift != 0 || first->block.count != block->count) {
+        return false;
+    }
+
+    for(size_t i = 0; i < block->count; i++) {
+        if(first->block.deltas[i].offset != block->deltas[i].offset || first->block.deltas[i].delta != block->deltas[i].delta) {
+            return false;
+        }
+    }
+
+    // nothing may follow the inner loop, which may move the pointer
+    return second->type == AN_LOOP && second->net_shift == second->loop->net_shift &&
+        loop->net_shift == second->net_shift;
+}
+
+static void lower_loop(const Annotation *loop, Emitter *emitter, uint16_t entry, bool nonzero);
+
+// Nested identical levels, as in [->+<[->+<[->+<X]]], apply the block
+// min(control, levels) times and run X only if the control is still nonzero
+static void lower_countdown(const Block *block, uint8_t levels, const Annotation *rest, Emitter *emitter, uint16_t at) {
+    // at most `levels`: move the control's whole value
+    size_t guard = barrier(emitter, OP_JRA, at);
+    emitter->program.commands[guard].value = levels;
+
+    for(size_t i = 0; i < block->count; i++) {
+        AnnotationDelta delta = block->deltas[i];
+
+        if(delta.offset != 0 && (uint8_t)delta.delta != 0) {
+            push_multiply(emitter, at + delta.offset, at, (uint8_t)delta.delta);
+        }
+    }
+
+    push(emitter, at, OP_SET, 0);
+    flush(emitter, at, true);
+    land(emitter, guard);
+
+    // the control is now zero unless every level runs, followed by X
+    size_t skip = barrier(emitter, OP_JRE, at);
+
+    for(size_t i = 0; i < block->count; i++) {
+        push(emitter, at + block->deltas[i].offset, OP_ADD, (uint8_t)(block->deltas[i].delta * levels));
+    }
+
+    lower_loop(rest, emitter, at, true);
+
+    flush(emitter, at + rest->net_shift, true);
+    land(emitter, skip);
+}
+
+// Returns k if the loop should compare with k rather than 0, else 0.
+// k cancels the body's final add to the control, provided the body also
+// starts with one, as in [-<+<++] (k = -2).
+static uint8_t compare_value(const Annotation *loop) {
+    if(loop->count == 0) {
+        return 0;
+    }
+
+    const AnnotationOp *first = &loop->ops[0];
+    const AnnotationOp *last = &loop->ops[loop->count - 1];
+
+    if(first->type != AN_BLOCK || last->type != AN_BLOCK) {
+        return 0;
+    }
+
+    // a single block must change two different cells
+    if(first == last && loop->net_shift == 0) {
+        return 0;
+    }
+
+    uint16_t position = 0;
+
+    for(size_t i = 0; i + 1 < loop->count; i++) {
+        position += loop->ops[i].net_shift;
+    }
+
+    uint8_t added = block_get(&first->block, 0);
+    uint8_t taken = block_get(&last->block, (uint16_t)(loop->net_shift - position));
+
+    return added != 0 ? (uint8_t)-taken : 0;
+}
+
+// A loop whose control cell is at `entry`
+static void lower_loop(const Annotation *loop, Emitter *emitter, uint16_t entry, bool nonzero) {
+    if(loop->analysis->elidable) {
+        lower_elided(loop, emitter, entry, nonzero);
+        return;
+    }
+
+    if(loop->count == 2 && loop->ops[0].type == AN_BLOCK) {
+        const Block *block = &loop->ops[0].block;
+        const Annotation *rest = loop;
+        uint8_t levels = 0;
+
+        while((uint8_t)block_get(block, 0) == UINT8_MAX && levels < UINT8_MAX && is_level(rest, block)) {
+            rest = rest->ops[1].loop;
+            levels++;
+        }
+
+        if(levels > 1) {
+            lower_countdown(block, levels, rest, emitter, entry);
+            return;
+        }
+    }
+
+    uint16_t exit = entry + loop->net_shift;
+    uint8_t value = compare_value(loop);
+    bool guarded = !nonzero;
+    bool repeats = !ends_on_zero(loop);
+    size_t guard = 0;
+
+    // The adds of `value` around the loop cancel those inside it
+    push(emitter, entry, OP_ADD, value);
+
+    if(guarded) {
+        guard = barrier(emitter, OP_JRE, entry);
+        emitter->program.commands[guard].value = value;
+    } else if(repeats) {
+        flush(emitter, entry, true);
+    }
+
+    size_t body_start = emitter->program.length;
+
+    // the closing jump returns here
+    if(repeats) {
+        emitter->target = true;
+    }
+
+    push(emitter, entry, OP_ADD, (uint8_t)-value);
+    lower_body(loop, emitter, entry, false, true);
+    push(emitter, exit, OP_ADD, value);
+
+    if(repeats) {
+        size_t back = barrier(emitter, OP_JRNE, exit);
+        emitter->program.commands[back].value = value;
+        patch(emitter, back, body_start);
+    }
+
+    if(guarded) {
+        flush(emitter, exit, true);
+        land(emitter, guard);
+    }
+
+    // both paths arrive with `value` in the cell, which should read zero
+    if(value != 0) {
+        push(emitter, exit, OP_SET, 0);
+    }
+}
+
 // `base` is where the data pointer starts, in the coordinates of the emitter
 static void lower_body(const Annotation *annotation, Emitter *emitter, uint16_t base, bool drop_control, bool loop_body) {
     // a real loop body is entered with a nonzero cell; the root is not
@@ -268,42 +426,9 @@ static void lower_body(const Annotation *annotation, Emitter *emitter, uint16_t 
                 break;
 
             case AN_LOOP: {
-                uint16_t exit = base + position + op.net_shift;
-                uint16_t entry = exit - op.loop->net_shift;
+                uint16_t entry = base + position + op.net_shift - op.loop->net_shift;
 
-                if(op.loop->analysis->elidable) {
-                    lower_elided(op.loop, emitter, entry, i == nonzero);
-                    break;
-                }
-
-                bool guarded = i != nonzero;
-                bool repeats = !ends_on_zero(op.loop);
-                size_t guard = 0;
-
-                if(guarded) {
-                    guard = barrier(emitter, OP_JRZ, entry);
-                } else if(repeats) {
-                    flush(emitter, entry, true);
-                }
-
-                size_t body_start = emitter->program.length;
-
-                // the closing jump returns here
-                if(repeats) {
-                    emitter->target = true;
-                }
-
-                lower_body(op.loop, emitter, entry, false, true);
-
-                if(repeats) {
-                    size_t back = barrier(emitter, OP_JRNZ, exit);
-                    patch(emitter, back, body_start);
-                }
-
-                if(guarded) {
-                    flush(emitter, exit, true);
-                    land(emitter, guard);
-                }
+                lower_loop(op.loop, emitter, entry, i == nonzero);
                 break;
             }
 
