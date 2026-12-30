@@ -9,8 +9,9 @@
 
 void vm_run(VmCommand *commands) {
     static const void *OP_LOOKUP[] = {
-        &&label_OP_JRZ,
-        &&label_OP_JRNZ,
+        &&label_OP_JRE,
+        &&label_OP_JRNE,
+        &&label_OP_JRA,
         &&label_OP_ADD,
         &&label_OP_SET,
         &&label_OP_CPY,
@@ -20,25 +21,30 @@ void vm_run(VmCommand *commands) {
         &&label_OP_END
     };
 
-    uint8_t base = 0;
     register uint16_t pointer = 0;
-    uint8_t tape[UINT16_MAX] = { 0 };
+    uint8_t tape[UINT16_MAX + 1] = { 0 };
 
     VmCommand command = *commands;
 
     vm_go();
 
-    vm_op(OP_JRZ) {
-        base = tape[pointer];
-        if(base == 0) {
+    vm_op(OP_JRE) {
+        if(tape[pointer] == command.value) {
             commands += command.jump;
         }
         vm_next();
     }
 
-    vm_op(OP_JRNZ) {
-        if(tape[pointer] != 0) {
-            commands += command.jump - 1;
+    vm_op(OP_JRNE) {
+        if(tape[pointer] != command.value) {
+            commands += command.jump;
+        }
+        vm_next();
+    }
+
+    vm_op(OP_JRA) {
+        if(tape[pointer] > command.value) {
+            commands += command.jump;
         }
         vm_next();
     }
@@ -54,12 +60,12 @@ void vm_run(VmCommand *commands) {
     }
 
     vm_op(OP_CPY) {
-        tape[pointer] += base;
+        tape[pointer] += tape[(uint16_t)(pointer + command.jump)];
         vm_next();
     }
 
     vm_op(OP_MUL) {
-        tape[pointer] += base * command.value;
+        tape[pointer] += tape[(uint16_t)(pointer + command.jump)] * command.value;
         vm_next();
     }
 

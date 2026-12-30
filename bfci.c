@@ -1,13 +1,13 @@
-#include <errno.h>
 #include <getopt.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <unistd.h>
 
+#include "src/analysis.h"
+#include "src/annotation.h"
 #include "src/compiler.h"
-#include "src/parser.h"
+#include "src/lowering.h"
 
 typedef enum {
     INTERPRET,
@@ -39,7 +39,7 @@ static void display_help(char *name) {
     display_usage(name);
     fprintf(stderr,
         "\n"
-        "A simple, small, moderately optimizing compiling interpreter for the\n"
+        "A simple, small, optimizing compiling interpreter for the\n"
         "brainfuck programming language.\n"
         "\n"
         "Arguments:\n"
@@ -101,46 +101,94 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    Program program;
-    size_t i = 0;
-    int depth = 0;
+    const char *source;
+    size_t srclen;
+    bool allocated = false;
+
     if(args.code != NULL) {
-        program = parse(args.code, strlen(args.code), &i, &depth, args.mode == INTERPRET);
+        source = args.code;
+        srclen = strlen(source);
     } else if(args.file != NULL) {
-        FILE *fp = fopen(args.file, "r");
+        FILE *fp = fopen(args.file, "rb");
         if(fp == NULL) {
             perror(args.file);
             return 1;
         }
 
-        fseek(fp, 0, SEEK_END);
-        size_t size = ftell(fp);
+        if(fseek(fp, 0, SEEK_END) != 0) {
+            perror(args.file);
+            fclose(fp);
+            return 1;
+        }
+
+        long size = ftell(fp);
+        if(size < 0) {
+            perror(args.file);
+            fclose(fp);
+            return 1;
+        }
+
         rewind(fp);
-        char *source = malloc(size);
-        fread(source, sizeof(char), size, fp);
+
+        char *buffer = malloc((size_t)size + 1);
+        if(buffer == NULL) {
+            perror("malloc");
+            fclose(fp);
+            return 1;
+        }
+
+        size_t read = fread(buffer, 1, (size_t)size, fp);
+        if(read != (size_t)size) {
+            fprintf(stderr, "Failed to read %s\n", args.file);
+            free(buffer);
+            fclose(fp);
+            return 1;
+        }
+
         fclose(fp);
 
-        program = parse(source, size, &i, &depth, args.mode == INTERPRET);
-        free(source);
+        source = buffer;
+        srclen = read;
+        allocated = true;
     } else {
         display_usage(argv[0]);
         return 1;
     }
 
-    if(depth > 0) {
-        fprintf(stderr, "Unmatched `[` in source at position %zu\n", i);
-        program_deinit(program);
-        return 1;
-    } else if(depth < 0) {
-        fprintf(stderr, "Unmatched `]` in source at position %zu\n", i);
-        program_deinit(program);
+    AnnotationError error;
+    Annotation *annotation = annotate(source, srclen, &error);
+
+    if(allocated) {
+        free((void *)source);
+    }
+
+    if(annotation == NULL) {
+        switch(error.type) {
+            case AN_ERROR_UNMATCHED_OPEN:
+                fprintf(stderr, "Unmatched `[` in source at position %zu\n", error.position);
+                break;
+
+            case AN_ERROR_UNMATCHED_CLOSE:
+                fprintf(stderr, "Unmatched `]` in source at position %zu\n", error.position);
+                break;
+
+            default:
+                fprintf(stderr, "Annotation failed\n");
+                break;
+        }
+
         return 1;
     }
 
+    analyze(annotation);
+    Program program = lower(annotation);
+    annotation_deinit(annotation);
+
 #ifdef DEBUG
     static const char *OP_NAMES[] = {
-        "jrz",
-        "jrnz",
+        "jre",
+        "jrne",
+        "jra",
         "add",
         "set",
         "cpy",
@@ -154,7 +202,7 @@ int main(int argc, char *argv[]) {
         VmCommand cmd = program.commands[j];
         printf("(%s %d %d %d)\n", OP_NAMES[cmd.op], (int8_t)cmd.value, (int16_t)cmd.shift, (int32_t)cmd.jump);
     }
-    printf("length: %ld; weight: %ld\n", program.length, program.weight);
+    printf("length: %zu\n", program.length);
 #endif
 
     switch(args.mode) {
